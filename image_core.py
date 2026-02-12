@@ -1,8 +1,11 @@
 # %%
-from typing import *
+import logging
 from pathlib import Path
+from typing import Iterable, Optional, Tuple, Union
+
 import functools as ft
 from dataclasses import dataclass
+
 # import os
 # os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"]=".9"
 # os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"]="false"
@@ -15,12 +18,17 @@ import equinox as eqx
 from einops import rearrange
 
 from architecture import (
-  ETConfig,
-  EnergyLayerNorm,
-  EnergyAttention,
-  HopfieldNetwork,
-  EnergyTransformer,
+    ETConfig,
+    EnergyLayerNorm,
+    EnergyAttention,
+    HopfieldNetwork,
+    EnergyTransformer,
 )
+
+LOG = logging.getLogger(__name__)
+OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
+PLOTS_DIR = OUTPUT_DIR / "plots"
+
 
 class Patcher:
   image_shape: Iterable[int]
@@ -192,59 +200,72 @@ class ImageEnergyTransformer(eqx.Module):
 
 
 # %%
-def load_checkpoint(path: Union[str, Path]):
-  """Load trained weights into our equinox module
+def load_checkpoint(path: Union[str, Path]) -> ImageEnergyTransformer:
+    """Load trained weights into our equinox module.
 
-  A manual process because the checkpoint was saved using different code in Flax
-  """
-  load_dict = dict(**np.load(path))
-  H, Y, D = load_dict["Wk"].shape
-  D, M = load_dict["Xi"].shape
-  scale_mems = M / D
-  et_conf = ETConfig(D, Y, n_heads=H, scale_mems=scale_mems)
-  full_conf = FullConfig(
-    image_shape=(3, 224, 224),
-    patch_size=16,
-    et_conf=et_conf,
-  )
+    A manual process because the checkpoint was saved using different code in Flax.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+    LOG.info("Loading checkpoint: %s", path)
+    load_dict = dict(**np.load(path))
+    H, Y, D = load_dict["Wk"].shape
+    D, M = load_dict["Xi"].shape
+    scale_mems = M / D
+    et_conf = ETConfig(D, Y, n_heads=H, scale_mems=scale_mems)
+    full_conf = FullConfig(
+        image_shape=(3, 224, 224),
+        patch_size=16,
+        et_conf=et_conf,
+    )
+    LOG.info(
+        "Config: image_shape=%s, patch_size=%d, D=%d, n_heads=%d, n_patches=%d",
+        full_conf.image_shape,
+        full_conf.patch_size,
+        D,
+        H,
+        (224 // 16) * (224 // 16),
+    )
 
-  key = jr.PRNGKey(0)
-  et = EnergyTransformer(key, et_conf)
+    key = jr.PRNGKey(0)
+    et = EnergyTransformer(key, et_conf)
 
-  attn = EnergyAttention(key, et_conf)
-  attn = eqx.tree_at(lambda attn: attn.Wk, attn, load_dict["Wk"])
-  attn = eqx.tree_at(lambda attn: attn.Wq, attn, load_dict["Wq"])
-  et = eqx.tree_at(lambda et: et.attn, et, attn)
+    attn = EnergyAttention(key, et_conf)
+    attn = eqx.tree_at(lambda attn: attn.Wk, attn, load_dict["Wk"])
+    attn = eqx.tree_at(lambda attn: attn.Wq, attn, load_dict["Wq"])
+    et = eqx.tree_at(lambda et: et.attn, et, attn)
 
-  hn = HopfieldNetwork(key, et_conf)
-  hn = eqx.tree_at(lambda hn: hn.Xi, hn, load_dict["Xi"])
-  et = eqx.tree_at(lambda et: et.hn, et, hn)
+    hn = HopfieldNetwork(key, et_conf)
+    hn = eqx.tree_at(lambda hn: hn.Xi, hn, load_dict["Xi"])
+    et = eqx.tree_at(lambda et: et.hn, et, hn)
 
-  iet = ImageEnergyTransformer(key, full_conf)
-  iet = eqx.tree_at(lambda iet: iet.et, iet, et)
+    iet = ImageEnergyTransformer(key, full_conf)
+    iet = eqx.tree_at(lambda iet: iet.et, iet, et)
 
-  enc = Linear(key, dim_in=iet.patcher.patch_elements, dim_out=et_conf.D)
-  enc = eqx.tree_at(lambda enc: enc.W, enc, load_dict["Wenc"])
-  enc = eqx.tree_at(lambda enc: enc.bias, enc, load_dict["Benc"])
-  iet = eqx.tree_at(lambda iet: iet.encoder, iet, enc)
+    enc = Linear(key, dim_in=iet.patcher.patch_elements, dim_out=et_conf.D)
+    enc = eqx.tree_at(lambda enc: enc.W, enc, load_dict["Wenc"])
+    enc = eqx.tree_at(lambda enc: enc.bias, enc, load_dict["Benc"])
+    iet = eqx.tree_at(lambda iet: iet.encoder, iet, enc)
 
-  dec = Linear(key, dim_in=et_conf.D, dim_out=iet.patcher.patch_elements)
-  dec = eqx.tree_at(lambda dec: dec.W, dec, load_dict["Wdec"])
-  dec = eqx.tree_at(lambda dec: dec.bias, dec, load_dict["Bdec"])
-  iet = eqx.tree_at(lambda iet: iet.decoder, iet, dec)
+    dec = Linear(key, dim_in=et_conf.D, dim_out=iet.patcher.patch_elements)
+    dec = eqx.tree_at(lambda dec: dec.W, dec, load_dict["Wdec"])
+    dec = eqx.tree_at(lambda dec: dec.bias, dec, load_dict["Bdec"])
+    iet = eqx.tree_at(lambda iet: iet.decoder, iet, dec)
 
-  lnorm = EnergyLayerNorm(D, use_bias=True)
-  lnorm = eqx.tree_at(lambda lnorm: lnorm.gamma, lnorm, load_dict["LNORM_gamma"])
-  lnorm = eqx.tree_at(lambda lnorm: lnorm.delta, lnorm, load_dict["LNORM_bias"])
-  iet = eqx.tree_at(lambda iet: iet.lnorm, iet, lnorm)
+    lnorm = EnergyLayerNorm(D, use_bias=True)
+    lnorm = eqx.tree_at(lambda lnorm: lnorm.gamma, lnorm, load_dict["LNORM_gamma"])
+    lnorm = eqx.tree_at(lambda lnorm: lnorm.delta, lnorm, load_dict["LNORM_bias"])
+    iet = eqx.tree_at(lambda iet: iet.lnorm, iet, lnorm)
 
-  cls_token = load_dict["CLS_token"]
-  mask_token = load_dict["MASK_token"]
-  pos_embed = load_dict["POS_embed"]
-  iet = eqx.tree_at(lambda iet: iet.cls_token, iet, cls_token)
-  iet = eqx.tree_at(lambda iet: iet.mask_token, iet, mask_token)
-  iet = eqx.tree_at(lambda iet: iet.pos_embed, iet, pos_embed)
-  return iet
+    cls_token = load_dict["CLS_token"]
+    mask_token = load_dict["MASK_token"]
+    pos_embed = load_dict["POS_embed"]
+    iet = eqx.tree_at(lambda iet: iet.cls_token, iet, cls_token)
+    iet = eqx.tree_at(lambda iet: iet.mask_token, iet, mask_token)
+    iet = eqx.tree_at(lambda iet: iet.pos_embed, iet, pos_embed)
+    LOG.info("Checkpoint loaded successfully")
+    return iet
 
 
 iet = load_checkpoint("./checkpoints/plaindict_ckpt.npz")
@@ -269,50 +290,79 @@ def array_to_img(x):
   return x
 
 
+def _setup_logging(level: int = logging.INFO, log_file: Path | None = None) -> None:
+    """Configure logging to console and optionally to a file."""
+    fmt = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+    datefmt = "%Y-%m-%d %H:%M:%S"
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    logging.basicConfig(
+        level=level,
+        format=fmt,
+        datefmt=datefmt,
+        handlers=handlers,
+        force=True,
+    )
+    logging.getLogger("jax._src.xla_bridge").setLevel(logging.WARNING)
+
+
 if __name__ == "__main__":
-  """Run the following test code to see if the model can be loaded and run on a single image"""
-  # %%
-  from PIL import Image
-  import matplotlib.pyplot as plt
+    """Run the following test code to see if the model can be loaded and run on a single image."""
+    # %%
+    from PIL import Image
 
-  iet = load_checkpoint("./checkpoints/plaindict_ckpt.npz")
+    import matplotlib.pyplot as plt
 
-  im = Image.open("imgs/00_parrot.png").convert("RGB")
-  x = jnp.array(img_to_array(im))
-  mask = np.zeros((iet.patcher.n_patches,), dtype=np.uint8)
-  key = jr.PRNGKey(0)
-  mask_idxs = jr.choice(
-    key, np.arange(iet.patcher.n_patches), shape=(iet.conf.n_mask,), replace=False
-  )
-  # mask_idxs = np.random.choice(np.arange(iet.patcher.n_patches), size=iet.patcher.n_patches // 2, replace=False)
-  mask[mask_idxs] = 1
-  mask = jnp.array(mask, dtype=jnp.uint8)
+    _setup_logging(log_file=OUTPUT_DIR / "image_core.log")
+    PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-  # masked input
-  xin = iet.patcher.patchify(x)
-  xin = iet.encode(xin)
-  xin = iet.prep_tokens(xin, mask)  # N+1,D
-  masked_input = iet.patcher.unpatchify(iet.decode(iet.lnorm(xin[1:])))
-  og_input = np.array(im)
+    iet = load_checkpoint("./checkpoints/plaindict_ckpt.npz")
 
-  out = iet(x, mask)
+    img_path = Path("imgs/00_parrot.png")
+    LOG.info("Loading image: %s", img_path)
+    im = Image.open(img_path).convert("RGB")
+    x = jnp.array(img_to_array(im))
+    mask = np.zeros((iet.patcher.n_patches,), dtype=np.uint8)
+    key = jr.PRNGKey(0)
+    mask_idxs = jr.choice(
+        key, np.arange(iet.patcher.n_patches), shape=(iet.conf.n_mask,), replace=False
+    )
+    mask[mask_idxs] = 1
+    mask = jnp.array(mask, dtype=jnp.uint8)
+    LOG.info("Mask: n_patches=%d, n_mask=%d", iet.patcher.n_patches, iet.conf.n_mask)
 
-  fig, axs = plt.subplots(1, 3, figsize=(12, 4))
-  def rm_ticks(ax):
-    ax.set_xticks([])
-    ax.set_yticks([])
-  [rm_ticks(ax) for ax in axs]
-    
-  ax = axs[0]
-  ax.imshow(array_to_img(masked_input) / 255.)
-  ax.set_title("Masked Input")
+    # masked input
+    xin = iet.patcher.patchify(x)
+    xin = iet.encode(xin)
+    xin = iet.prep_tokens(xin, mask)  # N+1,D
+    masked_input = iet.patcher.unpatchify(iet.decode(iet.lnorm(xin[1:])))
+    og_input = np.array(im)
 
-  ax = axs[1]
-  ax.imshow(array_to_img(out) / 255.)
-  ax.set_title("Reconstruction")
-  
-  ax = axs[2]
-  ax.imshow(og_input / 255.)
-  ax.set_title("Original Image")
+    nsteps, alpha = 12, 0.1
+    LOG.info("Running ImageEnergyTransformer forward (nsteps=%d, alpha=%.2f)", nsteps, alpha)
+    out = iet(x, mask, nsteps=nsteps, alpha=alpha)
+    LOG.info("Inference complete, output shape=%s", out.shape)
 
-  plt.show()
+    fig, axs = plt.subplots(1, 3, figsize=(12, 4))
+
+    def rm_ticks(ax):
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    for ax in axs:
+        rm_ticks(ax)
+
+    axs[0].imshow(array_to_img(masked_input) / 255.0)
+    axs[0].set_title("Masked Input")
+    axs[1].imshow(array_to_img(out) / 255.0)
+    axs[1].set_title("Reconstruction")
+    axs[2].imshow(og_input / 255.0)
+    axs[2].set_title("Original Image")
+
+    fig.tight_layout()
+    plot_path = PLOTS_DIR / "image_core_masked_reconstruction.png"
+    fig.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    LOG.info("Saved plot: %s", plot_path)

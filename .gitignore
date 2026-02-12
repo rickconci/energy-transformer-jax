@@ -18,7 +18,8 @@ flaxlogs
 newlogs
 *.mp4
 
-
+outputs/
+scratch.ipynb
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
